@@ -48,6 +48,51 @@ function cliErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Structured output emitted on stdout when a transaction command runs with
+ * `--json`. Progress messages are written to stderr in that mode, so stdout
+ * is always exactly one JSON document.
+ */
+export interface TransactionIdentifierOutput {
+  ok: true;
+  command: 'create-pool' | 'liquidate';
+  network: string;
+  /** Transaction hash returned by Horizon (`null` when nothing was submitted). */
+  hash: string | null;
+  /** Ledger number when reported by the network, otherwise `null`. */
+  ledger: number | null;
+  /** True when the command stopped without submitting a transaction. */
+  skipped?: boolean;
+  /** Liquidity pool id (create-pool only). */
+  poolId?: string;
+  /** RWA token contract address (liquidate only). */
+  assetId?: string;
+  /** Custody validator contract address (liquidate only). */
+  custodyValidator?: string;
+}
+
+/** Structured error emitted on stderr when `--json` is set. */
+export interface CliStructuredErrorOutput {
+  ok: false;
+  exitCode: number;
+  error: string;
+}
+
+let jsonMode = false;
+
+/** Progress log: stdout in text mode, stderr in --json mode. */
+function logInfo(message: string): void {
+  if (jsonMode) {
+    console.error(message);
+  } else {
+    console.log(message);
+  }
+}
+
+function normalizeLedger(ledger: unknown): number | null {
+  return typeof ledger === 'number' && Number.isFinite(ledger) ? ledger : null;
+}
+
 /** Optional network seams for tests; production uses real Horizon servers. */
 export interface CliDeps {
   createHorizonServer?: (
@@ -100,6 +145,9 @@ Commands:
   create-pool     Create and fund a Stellar liquidity pool
   liquidate       Liquidate an undercollateralized RWA position
   generate-types  Generate TypeScript types from Soroban contract schemas
+
+Transaction commands accept --json to print one JSON object to stdout with
+{ ok, command, network, hash, ledger, ...ids }. Progress logs go to stderr.
 
 Global Options:
   --interactive, -i   Launch guided interactive prompt mode
@@ -242,6 +290,7 @@ Options:
   --network <network>    Stellar network: testnet, mainnet, futurenet, standalone (default: testnet)
   --horizon-url <url>    Horizon server URL (optional, overrides default for network)
   --slippage <slippage>  Slippage tolerance as a decimal (default: 0.01 for 1%)
+  --json                 Emit one JSON object with the transaction identifiers
   --help, -h             Show this help message
 `);
 }
@@ -267,6 +316,7 @@ Options:
   --network <network>           Stellar network: testnet, mainnet, futurenet, standalone (default: testnet)
   --horizon-url <url>           Horizon server URL (optional, overrides default for network)
   --force                       Skip collateralization check and liquidate unconditionally
+  --json                        Emit one JSON object with the transaction identifiers
   --help, -h                    Show this help message
 `);
 }
@@ -635,17 +685,20 @@ export async function runInteractive(
 // create-pool command
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> {
+async function runCreatePool(
+  args: string[],
+  deps: CliDeps = {}
+): Promise<TransactionIdentifierOutput | undefined> {
   if (args.includes('--help') || args.includes('-h')) {
     printCreatePoolHelp();
-    return;
+    return undefined;
   }
 
   const options = parseArgs(args);
   const required = ['asset-a', 'asset-b', 'amount-a', 'amount-b', 'secret'];
   for (const req of required) {
     if (!options[req]) {
-      printCreatePoolHelp();
+      if (!jsonMode) printCreatePoolHelp();
       throw new CliValidationError(`Missing required option --${req}`);
     }
   }
@@ -678,7 +731,7 @@ async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> 
   }
 
   const horizonUrl = options['horizon-url'] || networkConfig.horizonUrl;
-  console.log(`Connecting to Stellar network: ${networkName} via ${horizonUrl}...`);
+  logInfo(`Connecting to Stellar network: ${networkName} via ${horizonUrl}...`);
   let server: Pick<Horizon.Server, 'loadAccount' | 'submitTransaction'>;
   try {
     server = deps.createHorizonServer
@@ -695,7 +748,7 @@ async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> 
     throw new CliValidationError(`Invalid --secret key: ${cliErrorMessage(error)}`);
   }
   const depositorAddress = depositorKeypair.publicKey();
-  console.log(`Depositor Account: ${depositorAddress}`);
+  logInfo(`Depositor Account: ${depositorAddress}`);
 
   const assetA = parseAsset(assetAStr);
   const assetB = parseAsset(assetBStr);
@@ -707,7 +760,7 @@ async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> 
   let sortedAmountB = amountB;
 
   if (compareAssets(assetA, assetB) > 0) {
-    console.log('Swapping assets lexicographically (Asset A must be lexicographically smaller than Asset B in Stellar LP)...');
+    logInfo('Swapping assets lexicographically (Asset A must be lexicographically smaller than Asset B in Stellar LP)...');
     sortedAssetA = assetB;
     sortedAssetB = assetA;
     sortedAmountA = amountB;
@@ -727,10 +780,10 @@ async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> 
   } catch (e) {
     poolId = (lpAsset as any).getLiquidityPoolId?.() || (lpAsset as any).poolId || '';
   }
-  console.log(`Liquidity Pool ID: ${poolId}`);
+  logInfo(`Liquidity Pool ID: ${poolId}`);
 
   // Load account to check balance and trustlines
-  console.log('Fetching account details...');
+  logInfo('Fetching account details...');
   let account;
   try {
     account = await server.loadAccount(depositorAddress);
@@ -762,19 +815,19 @@ async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> 
 
   // Add trustlines if missing
   if (!hasTrustline(sortedAssetA)) {
-    console.log(`Adding trustline for asset: ${sortedAssetA.getCode()}:${sortedAssetA.getIssuer()}...`);
+    logInfo(`Adding trustline for asset: ${sortedAssetA.getCode()}:${sortedAssetA.getIssuer()}...`);
     txBuilder.addOperation(Operation.changeTrust({ asset: sortedAssetA }));
     operationsAdded++;
   }
 
   if (!hasTrustline(sortedAssetB)) {
-    console.log(`Adding trustline for asset: ${sortedAssetB.getCode()}:${sortedAssetB.getIssuer()}...`);
+    logInfo(`Adding trustline for asset: ${sortedAssetB.getCode()}:${sortedAssetB.getIssuer()}...`);
     txBuilder.addOperation(Operation.changeTrust({ asset: sortedAssetB }));
     operationsAdded++;
   }
 
   if (!hasPoolTrustline(poolId)) {
-    console.log(`Adding trustline for pool shares: ${poolId}...`);
+    logInfo(`Adding trustline for pool shares: ${poolId}...`);
     txBuilder.addOperation(Operation.changeTrust({ asset: lpAsset }));
     operationsAdded++;
   }
@@ -784,11 +837,11 @@ async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> 
   const minPrice = (ratio * (1 - slippage)).toFixed(7);
   const maxPrice = (ratio * (1 + slippage)).toFixed(7);
 
-  console.log(`Depositing assets into pool:`);
-  console.log(`  Asset A Amount: ${sortedAmountA}`);
-  console.log(`  Asset B Amount: ${sortedAmountB}`);
-  console.log(`  Min Price Ratio: ${minPrice}`);
-  console.log(`  Max Price Ratio: ${maxPrice}`);
+  logInfo(`Depositing assets into pool:`);
+  logInfo(`  Asset A Amount: ${sortedAmountA}`);
+  logInfo(`  Asset B Amount: ${sortedAmountB}`);
+  logInfo(`  Min Price Ratio: ${minPrice}`);
+  logInfo(`  Max Price Ratio: ${maxPrice}`);
 
   txBuilder.addOperation(
     Operation.liquidityPoolDeposit({
@@ -805,33 +858,44 @@ async function runCreatePool(args: string[], deps: CliDeps = {}): Promise<void> 
   const tx = txBuilder.build();
   tx.sign(depositorKeypair);
 
-  console.log(`Submitting transaction with ${operationsAdded} operations to network...`);
+  logInfo(`Submitting transaction with ${operationsAdded} operations to network...`);
   let response;
   try {
     response = await server.submitTransaction(tx);
   } catch (error) {
     throw new CliNetworkError(`Failed to submit transaction: ${cliErrorMessage(error)}`);
   }
-  console.log('Transaction submitted successfully!');
-  console.log(`Hash: ${response.hash}`);
-  console.log(`Ledger: ${(response as any).ledger}`);
+  logInfo('Transaction submitted successfully!');
+  logInfo(`Hash: ${response.hash}`);
+  logInfo(`Ledger: ${(response as any).ledger}`);
+
+  return {
+    ok: true,
+    command: 'create-pool',
+    network: networkName,
+    hash: response.hash,
+    ledger: normalizeLedger((response as any).ledger),
+    poolId,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // liquidate command
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function runLiquidate(args: string[]): Promise<void> {
+async function runLiquidate(
+  args: string[]
+): Promise<TransactionIdentifierOutput | undefined> {
   if (args.includes('--help') || args.includes('-h')) {
     printLiquidateHelp();
-    return;
+    return undefined;
   }
 
   const options = parseArgs(args);
   const required = ['asset-id', 'custody-validator', 'secret', 'evidence-hash'];
   for (const req of required) {
     if (!options[req]) {
-      printLiquidateHelp();
+      if (!jsonMode) printLiquidateHelp();
       throw new CliValidationError(`Missing required option --${req}`);
     }
   }
@@ -862,7 +926,7 @@ async function runLiquidate(args: string[]): Promise<void> {
   }
 
   const horizonUrl = options['horizon-url'] || networkConfig.horizonUrl;
-  console.log(`Connecting to Stellar network: ${networkName} via ${horizonUrl}...`);
+  logInfo(`Connecting to Stellar network: ${networkName} via ${horizonUrl}...`);
 
   let adminKeypair: Keypair;
   try {
@@ -870,9 +934,9 @@ async function runLiquidate(args: string[]): Promise<void> {
   } catch (error) {
     throw new CliValidationError(`Invalid --secret key: ${cliErrorMessage(error)}`);
   }
-  console.log(`Admin Account: ${adminKeypair.publicKey()}`);
-  console.log(`Asset ID: ${assetId}`);
-  console.log(`Custody Validator: ${custodyValidatorId}`);
+  logInfo(`Admin Account: ${adminKeypair.publicKey()}`);
+  logInfo(`Asset ID: ${assetId}`);
+  logInfo(`Custody Validator: ${custodyValidatorId}`);
 
   // Instantiate CustodyClient
   const custodyClient = new CustodyClient(
@@ -883,44 +947,53 @@ async function runLiquidate(args: string[]): Promise<void> {
 
   // Check collateralization unless --force is set
   if (!force) {
-    console.log('\nChecking collateralization status...');
+    logInfo('\nChecking collateralization status...');
     try {
       const backingStatus = await custodyClient.verifyAssetBacking(assetId);
 
       if (backingStatus.isValid) {
-        console.log('✅ Asset is currently fully backed by valid custody attestation.');
-        console.log('   Use --force to liquidate anyway.');
-        return;
+        logInfo('✅ Asset is currently fully backed by valid custody attestation.');
+        logInfo('   Use --force to liquidate anyway.');
+        return {
+          ok: true,
+          command: 'liquidate',
+          network: networkName,
+          hash: null,
+          ledger: null,
+          skipped: true,
+          assetId,
+          custodyValidator: custodyValidatorId,
+        };
       }
 
       // Describe why the position is undercollateralized
       if (backingStatus.alerts.length > 0) {
-        console.log(`⚠️  Custody alerts detected:`);
+        logInfo(`⚠️  Custody alerts detected:`);
         for (const alert of backingStatus.alerts) {
-          console.log(`    - ${alert}`);
+          logInfo(`    - ${alert}`);
         }
       }
 
       if (!backingStatus.latestAttestation) {
-        console.log('⚠️  No valid attestation found — asset has no confirmed collateral backing.');
+        logInfo('⚠️  No valid attestation found — asset has no confirmed collateral backing.');
       } else {
         const expiredAt = new Date(backingStatus.latestAttestation.expiresAt);
-        console.log(`⚠️  Latest attestation expired at: ${expiredAt.toISOString()}`);
-        console.log(`   Insurance status: ${backingStatus.insuranceStatus}`);
+        logInfo(`⚠️  Latest attestation expired at: ${expiredAt.toISOString()}`);
+        logInfo(`   Insurance status: ${backingStatus.insuranceStatus}`);
       }
 
-      console.log('\n🔴 Position is undercollateralized. Proceeding with liquidation...');
+      logInfo('\n🔴 Position is undercollateralized. Proceeding with liquidation...');
     } catch (err: unknown) {
       console.warn(`Warning: Could not verify collateral on-chain (${cliErrorMessage(err)}). Proceeding with liquidation as requested...`);
     }
   } else {
-    console.log('⚡ --force flag set. Skipping collateralization check...');
+    logInfo('⚡ --force flag set. Skipping collateralization check...');
   }
 
   // Trigger the insurance claim / liquidation
-  console.log(`\nTriggering insurance claim on Custody Validator...`);
-  console.log(`  Reason: ${reason}`);
-  console.log(`  Evidence Hash: ${evidenceHash}`);
+  logInfo(`\nTriggering insurance claim on Custody Validator...`);
+  logInfo(`  Reason: ${reason}`);
+  logInfo(`  Evidence Hash: ${evidenceHash}`);
 
   let result;
   try {
@@ -934,11 +1007,21 @@ async function runLiquidate(args: string[]): Promise<void> {
     throw new CliNetworkError(`Failed to trigger insurance claim: ${cliErrorMessage(error)}`);
   }
 
-  console.log('\n✅ Liquidation triggered successfully!');
-  console.log(`   Transaction Hash: ${result.hash}`);
-  console.log(`   Ledger: ${(result as any).ledger ?? 'pending'}`);
-  console.log('\nThe custody contract has emitted an "insurance_claim_triggered" event.');
-  console.log('The insurance provider will now process the claim and compensate token holders.');
+  logInfo('\n✅ Liquidation triggered successfully!');
+  logInfo(`   Transaction Hash: ${result.hash}`);
+  logInfo(`   Ledger: ${(result as any).ledger ?? 'pending'}`);
+  logInfo('\nThe custody contract has emitted an "insurance_claim_triggered" event.');
+  logInfo('The insurance provider will now process the claim and compensate token holders.');
+
+  return {
+    ok: true,
+    command: 'liquidate',
+    network: networkName,
+    hash: result.hash,
+    ledger: normalizeLedger((result as any).ledger),
+    assetId,
+    custodyValidator: custodyValidatorId,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -977,23 +1060,40 @@ export async function runCli(
 
   const command = args[0];
   const commandArgs = args.slice(1);
+  const wantsJson = args.includes('--json');
 
   try {
+    let txResult: TransactionIdentifierOutput | undefined;
+
     if (command === 'create-pool') {
-      await runCreatePool(commandArgs, deps);
+      jsonMode = wantsJson;
+      txResult = await runCreatePool(commandArgs, deps);
     } else if (command === 'liquidate') {
-      await runLiquidate(commandArgs);
+      jsonMode = wantsJson;
+      txResult = await runLiquidate(commandArgs);
     } else if (command === 'generate-types') {
       await runGenerateTypes(commandArgs);
     } else {
-      printHelp();
+      if (!wantsJson) printHelp();
       throw new CliValidationError(`Unknown command: "${command}".`);
+    }
+
+    if (wantsJson && txResult) {
+      console.log(JSON.stringify(txResult));
     }
     return 0;
   } catch (error) {
     const exitCode = error instanceof CliError ? error.exitCode : 1;
-    console.error(`\n❌ Error [${exitCode}]: ${cliErrorMessage(error)}`);
+    const message = cliErrorMessage(error);
+    if (wantsJson) {
+      const payload: CliStructuredErrorOutput = { ok: false, exitCode, error: message };
+      console.error(JSON.stringify(payload));
+    } else {
+      console.error(`\n❌ Error [${exitCode}]: ${message}`);
+    }
     return exitCode;
+  } finally {
+    jsonMode = false;
   }
 }
 
