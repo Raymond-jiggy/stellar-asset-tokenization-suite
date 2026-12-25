@@ -5,6 +5,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
+import { buildTransactionsExport } from './transactionExport';
+import {
+  filterTransactionsByTypeAndDate,
+  validateDateRange,
+} from './transactionFilters';
 import {
   ChevronLeft,
   ChevronRight,
@@ -19,6 +24,7 @@ import {
   AlertCircle,
   Loader2,
   Inbox,
+  Download,
 } from 'lucide-react';
 
 // Transaction Types
@@ -75,6 +81,7 @@ export default function TransactionHistory({ transactions, onOpenExplorer, isLoa
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [dateRange, setDateRange] = useState<{ start: string; end: string }>({ start: '', end: '' });
   const [searchQuery, setSearchQuery] = useState('');
+  const [exportError, setExportError] = useState<string | null>(null);
 
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
@@ -90,30 +97,26 @@ export default function TransactionHistory({ transactions, onOpenExplorer, isLoa
     return Array.from(tokenSet.entries());
   }, [transactions]);
 
+  // Date-range validation: an invalid or reversed range shows an inline
+  // error and no results, instead of silently applying the wrong rows.
+  const dateRangeError = validateDateRange(dateRange.start, dateRange.end);
+
   // Filter transactions
   const filteredTransactions = useMemo(() => {
-    return transactions.filter((tx) => {
-      // Type filter
-      if (filterType !== 'all' && tx.type !== filterType) return false;
+    if (dateRangeError) return [];
 
+    const typeAndDateFiltered = filterTransactionsByTypeAndDate(transactions, {
+      type: filterType,
+      dateFrom: dateRange.start,
+      dateTo: dateRange.end,
+    });
+
+    return typeAndDateFiltered.filter((tx) => {
       // Token filter
       if (filterToken !== 'all' && tx.token !== filterToken) return false;
 
       // Status filter
       if (filterStatus !== 'all' && tx.status !== filterStatus) return false;
-
-      // Date range filter
-      if (dateRange.start) {
-        const txDate = new Date(tx.date);
-        const startDate = new Date(dateRange.start);
-        if (txDate < startDate) return false;
-      }
-      if (dateRange.end) {
-        const txDate = new Date(tx.date);
-        const endDate = new Date(dateRange.end);
-        endDate.setHours(23, 59, 59, 999);
-        if (txDate > endDate) return false;
-      }
 
       // Search query
       if (searchQuery.trim()) {
@@ -129,7 +132,7 @@ export default function TransactionHistory({ transactions, onOpenExplorer, isLoa
 
       return true;
     });
-  }, [transactions, filterType, filterToken, filterStatus, dateRange, searchQuery]);
+  }, [transactions, filterType, filterToken, filterStatus, dateRange, searchQuery, dateRangeError]);
 
   // Sort transactions
   const sortedTransactions = useMemo(() => {
@@ -182,6 +185,32 @@ export default function TransactionHistory({ transactions, onOpenExplorer, isLoa
   const getAriaSort = (field: typeof sortField): 'ascending' | 'descending' | 'none' => {
     if (sortField !== field) return 'none';
     return sortDirection === 'asc' ? 'ascending' : 'descending';
+  };
+
+  // Export the visible (filtered + sorted) transactions across all pages.
+  // A failed export only shows an error; it changes no table state.
+  const handleExport = () => {
+    setExportError(null);
+    try {
+      const file = buildTransactionsExport(sortedTransactions, { now: new Date() });
+      if (typeof document === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
+        throw new Error('Browser download is not available in this environment.');
+      }
+      const blob = new Blob([file.content], { type: file.mimeType });
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = file.filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Could not export transactions.');
+    }
   };
 
   const formatDate = (date: Date) => {
@@ -281,17 +310,19 @@ export default function TransactionHistory({ transactions, onOpenExplorer, isLoa
         <Input
           type="date"
           value={dateRange.start}
-          onChange={(e) => setDateRange((prev) => ({ ...prev, start: e.target.value }))}
+          onChange={(e) => handleFilterChange(setDateRange, { ...dateRange, start: e.target.value })}
           className="w-auto"
           aria-label="Start date"
+          aria-invalid={dateRangeError ? true : undefined}
         />
         <span className="text-gray-400 text-sm">to</span>
         <Input
           type="date"
           value={dateRange.end}
-          onChange={(e) => setDateRange((prev) => ({ ...prev, end: e.target.value }))}
+          onChange={(e) => handleFilterChange(setDateRange, { ...dateRange, end: e.target.value })}
           className="w-auto"
           aria-label="End date"
+          aria-invalid={dateRangeError ? true : undefined}
         />
         {(dateRange.start || dateRange.end) && (
           <Button
@@ -307,11 +338,37 @@ export default function TransactionHistory({ transactions, onOpenExplorer, isLoa
         )}
       </div>
 
-      {/* Results Summary */}
-      <div className="text-sm text-gray-500">
-        {filteredTransactions.length} transaction{filteredTransactions.length !== 1 ? 's' : ''}
-        {filteredTransactions.length !== transactions.length && ` (filtered from ${transactions.length})`}
+      {dateRangeError && (
+        <p role="alert" className="text-sm text-red-500 dark:text-red-400">
+          {dateRangeError}
+        </p>
+      )}
+
+      {/* Results Summary + Export */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-sm text-gray-500">
+          {filteredTransactions.length} transaction{filteredTransactions.length !== 1 ? 's' : ''}
+          {filteredTransactions.length !== transactions.length && ` (filtered from ${transactions.length})`}
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={handleExport}
+          disabled={sortedTransactions.length === 0}
+          title={`Export all ${sortedTransactions.length} visible transaction(s) as CSV`}
+          aria-label="Export visible transactions as CSV"
+        >
+          <Download className="h-4 w-4 mr-1" aria-hidden="true" />
+          Export CSV
+        </Button>
       </div>
+
+      {exportError && (
+        <p role="alert" className="text-sm text-red-500 dark:text-red-400">
+          {exportError}
+        </p>
+      )}
 
       {/* Empty State */}
       {sortedTransactions.length === 0 && !isLoading && (
