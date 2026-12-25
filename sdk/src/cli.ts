@@ -100,6 +100,7 @@ Commands:
   create-pool     Create and fund a Stellar liquidity pool
   liquidate       Liquidate an undercollateralized RWA position
   generate-types  Generate TypeScript types from Soroban contract schemas
+  verify-contracts Verify the configured contract addresses for a network
 
 Global Options:
   --interactive, -i   Launch guided interactive prompt mode
@@ -942,6 +943,204 @@ async function runLiquidate(args: string[]): Promise<void> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// verify-contracts command
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Contract name -> environment variable that holds its configured address. */
+export const CONTRACT_ADDRESS_ENV_VARS: Record<string, string> = {
+  ASSET_FACTORY: 'ASSET_FACTORY_ADDRESS',
+  COMPLIANCE_REGISTRY: 'COMPLIANCE_REGISTRY_ADDRESS',
+  DIVIDEND_DISTRIBUTOR: 'DIVIDEND_DISTRIBUTOR_ADDRESS',
+  SECONDARY_MARKET: 'SECONDARY_MARKET_ADDRESS',
+  CUSTODY_VALIDATOR: 'CUSTODY_VALIDATOR_ADDRESS',
+  RWA_TOKEN: 'RWA_TOKEN_ADDRESS',
+};
+
+export interface ContractAddressCheck {
+  contract: string;
+  envVar: string;
+  address: string | null;
+  valid: boolean;
+  error?: string;
+}
+
+export interface VerifyContractsResult {
+  network: string;
+  source: string;
+  valid: boolean;
+  contracts: ContractAddressCheck[];
+}
+
+/**
+ * Parse a `.env`-style or JSON file of contract addresses into a flat map
+ * keyed by environment variable name. Returns a validation error for
+ * malformed content instead of throwing.
+ */
+export function parseContractAddressFile(content: string): Record<string, string> {
+  const trimmed = content.trim();
+  if (trimmed === '') {
+    throw new CliValidationError('Contract address file is empty');
+  }
+
+  const out: Record<string, string> = {};
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new CliValidationError(`Invalid JSON contract address file: ${cliErrorMessage(error)}`);
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new CliValidationError('Contract address JSON file must be an object of contract names to addresses');
+    }
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'string') out[key.trim()] = value.trim();
+    }
+    return out;
+  }
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const normalized = line.startsWith('export ') ? line.slice('export '.length).trim() : line;
+    const eq = normalized.indexOf('=');
+    if (eq <= 0) {
+      throw new CliValidationError(`Invalid line in contract address file: "${rawLine}"`);
+    }
+    const key = normalized.slice(0, eq).trim();
+    let value = normalized.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Look up a configured address by env var name or by contract name. */
+function readConfiguredAddress(entries: Record<string, string | undefined>, contract: string, envVar: string): string | undefined {
+  const direct = entries[envVar];
+  if (typeof direct === 'string' && direct.trim() !== '') return direct.trim();
+  const byName = entries[contract];
+  if (typeof byName === 'string' && byName.trim() !== '') return byName.trim();
+  return undefined;
+}
+
+/**
+ * Check every configured contract address. Pure: no network calls and no
+ * state changes. Missing or malformed addresses make `valid` false.
+ */
+export function verifyConfiguredContractAddresses(
+  entries: Record<string, string | undefined>,
+  network: string,
+  source: string
+): VerifyContractsResult {
+  const contracts: ContractAddressCheck[] = Object.entries(CONTRACT_ADDRESS_ENV_VARS).map(
+    ([contract, envVar]) => {
+      const address = readConfiguredAddress(entries, contract, envVar);
+      if (!address) {
+        return { contract, envVar, address: null, valid: false, error: 'missing address' };
+      }
+      const invalid = validators.contractAddress(address);
+      return {
+        contract,
+        envVar,
+        address,
+        valid: invalid === null,
+        ...(invalid ? { error: invalid } : {}),
+      };
+    }
+  );
+  return { network, source, valid: contracts.every((c) => c.valid), contracts };
+}
+
+function printVerifyContractsHelp() {
+  console.log(`
+Stellar RWA Suite CLI - Verify Configured Contract Addresses
+
+Reads the configured contract addresses and checks that each one is a valid
+56-character uppercase Stellar address. Read-only: no network call is made
+and no state is changed. Exits 2 when any address is missing or invalid.
+
+Usage:
+  node dist/cli.js verify-contracts [options]
+
+Options:
+  --network <network>    Stellar network: testnet, mainnet, futurenet, standalone (default: testnet)
+  --env-file <file>      Read KEY=VALUE lines from this file (e.g. .env.testnet)
+  --addresses <file>     Read addresses from this .env or JSON file (alias of --env-file)
+  --help, -h             Show this help message
+
+Without --env-file/--addresses, addresses are read from process.env:
+  ASSET_FACTORY_ADDRESS, COMPLIANCE_REGISTRY_ADDRESS,
+  DIVIDEND_DISTRIBUTOR_ADDRESS, SECONDARY_MARKET_ADDRESS,
+  CUSTODY_VALIDATOR_ADDRESS, RWA_TOKEN_ADDRESS
+`);
+}
+
+async function runVerifyContracts(args: string[]): Promise<VerifyContractsResult | undefined> {
+  if (args.includes('--help') || args.includes('-h')) {
+    printVerifyContractsHelp();
+    return undefined;
+  }
+
+  const options = parseArgs(args);
+  const networkName = options['network'] || 'testnet';
+  if (!STELLAR_NETWORKS[networkName]) {
+    throw new CliValidationError(`Unsupported network: "${networkName}". Supported: testnet, mainnet, futurenet, standalone`);
+  }
+
+  const file = options['env-file'] || options['addresses'];
+  let entries: Record<string, string | undefined>;
+  let source = 'process.env';
+
+  if (file !== undefined) {
+    if (file === 'true' || file.trim() === '') {
+      throw new CliValidationError('Missing file path for --env-file/--addresses');
+    }
+    const fs = require('fs');
+    const path = require('path');
+    const resolved = path.resolve(process.cwd(), file);
+    let content: string;
+    try {
+      content = fs.readFileSync(resolved, 'utf8');
+    } catch (error) {
+      throw new CliValidationError(`Cannot read contract address file "${file}": ${cliErrorMessage(error)}`);
+    }
+    entries = parseContractAddressFile(content);
+    source = file;
+  } else {
+    entries = process.env;
+  }
+
+  const result = verifyConfiguredContractAddresses(entries, networkName, source);
+
+  console.log(`\nContract address verification (${result.network})`);
+  console.log(`Source: ${result.source}\n`);
+  for (const check of result.contracts) {
+    if (check.valid) {
+      console.log(`  ✅ ${check.contract} (${check.envVar}): ${check.address}`);
+    } else {
+      console.log(`  ❌ ${check.contract} (${check.envVar}): ${check.address ?? 'missing'} — ${check.error}`);
+    }
+  }
+
+  const invalidCount = result.contracts.filter((c) => !c.valid).length;
+  if (!result.valid) {
+    console.log('');
+    throw new CliValidationError(
+      `${invalidCount} of ${result.contracts.length} configured contract address(es) are missing or invalid`
+    );
+  }
+
+  console.log(`\n✅ All ${result.contracts.length} configured contract addresses are valid.`);
+  return result;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Main entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -985,6 +1184,8 @@ export async function runCli(
       await runLiquidate(commandArgs);
     } else if (command === 'generate-types') {
       await runGenerateTypes(commandArgs);
+    } else if (command === 'verify-contracts') {
+      await runVerifyContracts(commandArgs);
     } else {
       printHelp();
       throw new CliValidationError(`Unknown command: "${command}".`);
