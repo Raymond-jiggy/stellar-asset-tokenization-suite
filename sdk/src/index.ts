@@ -18,7 +18,11 @@ import {
   HorizonError,
   parseHorizonError,
   describeHorizonError,
+  defaultRetryConfig,
+  type RetryConfig,
+  type RetryEventListener,
 } from './errors';
+import { serializeBigInts, stringifyJSON, parseJSON } from './types';
 import {
   DEFAULT_DECIMALS,
   DEFAULT_FEE_RATE,
@@ -48,6 +52,9 @@ import type {
   SimulationOptions,
   BatchTransactionOperation,
   BatchTransactionResult,
+  RWASDKConfig,
+  Portfolio,
+  DeploymentOptions,
 } from './types';
 export * from './types';
 
@@ -702,14 +709,14 @@ export class StellarRWASDK {
     // Initialize all clients
     this.assetFactory = new AssetFactory(
       config.stellar.serverUrl,
-      config.contracts.assetFactory,
+      config.contracts.assetFactory as unknown as string,
       config.stellar.passphrase
     );
     this.complianceClient = new ComplianceClient(config);
     this.dividendClient = new DividendClient(config);
     this.marketClient = new MarketClient(config);
     this.custodyClient = new CustodyClient(
-      config.contracts.custodyValidator,
+      config.contracts.custodyValidator as unknown as string,
       config.stellar.serverUrl,
       config.stellar.passphrase
     );
@@ -848,14 +855,14 @@ export class StellarRWASDK {
     // Reinitialize clients with new config
     this.assetFactory = new AssetFactory(
       this.config.stellar.serverUrl,
-      this.config.contracts.assetFactory,
+      this.config.contracts.assetFactory as unknown as string,
       this.config.stellar.passphrase
     );
     this.complianceClient = new ComplianceClient(this.config);
     this.dividendClient = new DividendClient(this.config);
     this.marketClient = new MarketClient(this.config);
     this.custodyClient = new CustodyClient(
-      this.config.contracts.custodyValidator,
+      this.config.contracts.custodyValidator as unknown as string,
       this.config.stellar.serverUrl,
       this.config.stellar.passphrase
     );
@@ -873,7 +880,8 @@ export class StellarRWASDK {
     protocolVersion: number;
   }> {
     try {
-      const server = new (await import('stellar-sdk')).Server(this.config.stellar.serverUrl);
+      const stellarSdk = (await import('stellar-sdk')) as any;
+      const server = new stellarSdk.SorobanRpc.Server(this.config.stellar.serverUrl);
       const network = await server.network();
       
       return {
@@ -884,7 +892,7 @@ export class StellarRWASDK {
         protocolVersion: network.protocolVersion
       };
     } catch (error) {
-      throw new NetworkError(`Failed to get network info: ${error.message}`);
+      throw new NetworkError(`Failed to get network info: ${(error as Error).message}`);
     }
   }
 
@@ -921,7 +929,7 @@ export class StellarRWASDK {
     ];
 
     for (const contract of requiredContracts) {
-      if (!this.config.contracts[contract]) {
+      if (!(this.config.contracts as any)[contract]) {
         throw new InvalidParametersError(`${contract} contract address is required`);
       }
     }
@@ -954,9 +962,10 @@ export class StellarRWASDK {
     }
 
     const executeDeploy = async () => {
+      const deployOptions = options as any;
       try {
         // Step 1: Deploy the RWA token
-        const tokenResult = await this.assetFactory.deployRWAToken(
+        const tokenResult = await (this.assetFactory as any).deployRWAToken(
           deployer,
           options,
           txOptions
@@ -964,12 +973,12 @@ export class StellarRWASDK {
 
         // Step 2: Initialize compliance for the token (if needed)
         let complianceHash = '';
-        if (options.initializeCompliance) {
+        if (deployOptions.initializeCompliance) {
           complianceHash = await this.complianceClient.initialize(
             deployer,
             deployer, // Use deployer as admin
-            options.kycRequired || true,
-            options.transferRestrictions || true,
+            deployOptions.kycRequired || true,
+            deployOptions.transferRestrictions || true,
             txOptions
           );
         }
@@ -983,7 +992,7 @@ export class StellarRWASDK {
 
         // Step 4: Initialize dividend distributor (if needed)
         let dividendHash = '';
-        if (options.initializeDividends) {
+        if (deployOptions.initializeDividends) {
           // This would be handled by the asset factory during token deployment
           dividendHash = tokenResult.assetFactoryHash;
         }
@@ -996,7 +1005,7 @@ export class StellarRWASDK {
           marketHash
         };
       } catch (error) {
-        throw new ContractError(`Complete deployment failed: ${error.message}`);
+        throw new ContractError(`Complete deployment failed: ${(error as Error).message}`);
       }
     };
 
@@ -1092,7 +1101,7 @@ export class StellarRWASDK {
       this._portfolioCache.set(cacheKey, { data: portfolio, expiry: Date.now() + 60_000 });
       return portfolio;
     } catch (error) {
-      throw new ContractError(`Failed to get user portfolio: ${error.message}`);
+      throw new ContractError(`Failed to get user portfolio: ${(error as Error).message}`);
     }
   }
 
@@ -1121,7 +1130,7 @@ export class StellarRWASDK {
       // For now, return a placeholder implementation
       throw new ContractError('getPlatformStats not implemented');
     } catch (error) {
-      throw new ContractError(`Failed to get platform stats: ${error.message}`);
+      throw new ContractError(`Failed to get platform stats: ${(error as Error).message}`);
     }
   }
 
@@ -1222,7 +1231,7 @@ export class StellarRWASDK {
   ): Promise<GasEstimate> {
     const { SorobanRpc } = await import('stellar-sdk');
     const server = options.server ?? new SorobanRpc.Server(this.config.stellar.serverUrl);
-    return estimateGas(operation, { ...params, ...options, server });
+    return estimateGas(operation, { ...params, ...options, server: server as any });
   }
 
   /**

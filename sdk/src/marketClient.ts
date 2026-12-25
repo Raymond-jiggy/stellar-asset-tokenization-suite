@@ -1,5 +1,5 @@
 import { 
-  Server, 
+  SorobanRpc, 
   TransactionBuilder, 
   Networks, 
   Account, 
@@ -33,8 +33,8 @@ import { createLogger, Logger } from './logger';
 import { validateAddress, validateAmount, validateNonEmptyString, validatePositiveInteger, validateServerUrl, validateRange } from './validation';
 
 export class MarketClient {
-  private server: Server;
-  private contract: Contract;
+  private server: any;
+  private contract: any;
   private config: RWASDKConfig;
   private logger: Logger;
 
@@ -42,8 +42,8 @@ export class MarketClient {
     validateServerUrl(config.stellar.serverUrl, 'config.stellar.serverUrl');
     validateAddress(config.contracts.secondaryMarket, 'config.contracts.secondaryMarket');
     this.config = config;
-    this.server = new Server(config.stellar.serverUrl);
-    this.contract = new Contract(config.contracts.secondaryMarket);
+    this.server = new SorobanRpc.Server(config.stellar.serverUrl);
+    this.contract = new Contract(config.contracts.secondaryMarket.toString());
     this.logger = createLogger('MarketClient');
   }
 
@@ -65,14 +65,14 @@ export class MarketClient {
       
       const call = this.contract.call(
         'create_buy_order',
-        new Address(options.tokenAddress),
-        new ScInt(options.amount, xdr.ScValType.ScvI128),
-        new ScInt(options.price, xdr.ScValType.ScvI128),
+        new Address(options.tokenAddress.toString()),
+        new ScInt(options.amount, { type: 'i128' }),
+        new ScInt(options.price, { type: 'i128' }),
         new ScInt(Math.floor(expiresAt.getTime() / 1000))
       );
 
       const transaction = new TransactionBuilder(account, {
-        fee: txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE,
+        fee: String(txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE),
         networkPassphrase: this.config.stellar.passphrase
       })
         .addOperation(call)
@@ -116,14 +116,14 @@ export class MarketClient {
       
       const call = this.contract.call(
         'create_sell_order',
-        new Address(options.tokenAddress),
-        new ScInt(options.amount, xdr.ScValType.ScvI128),
-        new ScInt(options.price, xdr.ScValType.ScvI128),
+        new Address(options.tokenAddress.toString()),
+        new ScInt(options.amount, { type: 'i128' }),
+        new ScInt(options.price, { type: 'i128' }),
         new ScInt(Math.floor(expiresAt.getTime() / 1000))
       );
 
       const transaction = new TransactionBuilder(account, {
-        fee: txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE,
+        fee: String(txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE),
         networkPassphrase: this.config.stellar.passphrase
       })
         .addOperation(call)
@@ -163,7 +163,7 @@ export class MarketClient {
       const call = this.contract.call('cancel_order', new ScInt(orderId));
 
       const transaction = new TransactionBuilder(account, {
-        fee: txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE,
+        fee: String(txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE),
         networkPassphrase: this.config.stellar.passphrase
       })
         .addOperation(call)
@@ -195,10 +195,10 @@ export class MarketClient {
     try {
       const account = await this.server.getAccount(caller.toString());
       
-      const call = this.contract.call('match_orders', new Address(tokenAddress));
+      const call = this.contract.call('match_orders', new Address(tokenAddress.toString()));
 
       const transaction = new TransactionBuilder(account, {
-        fee: txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE,
+        fee: String(txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE),
         networkPassphrase: this.config.stellar.passphrase
       })
         .addOperation(call)
@@ -222,7 +222,7 @@ export class MarketClient {
   async getOrderBook(tokenAddress: Address): Promise<OrderBook> {
     validateAddress(tokenAddress, 'tokenAddress');
     try {
-      const result = await this.contract.call('get_order_book', new Address(tokenAddress));
+      const result = await this.contract.call('get_order_book', new Address(tokenAddress.toString()));
       const orderBook = this.convertScValToOrderBook(result.result);
       return orderBook;
     } catch (error) {
@@ -244,7 +244,7 @@ export class MarketClient {
   async getUserOrders(user: Address): Promise<Order[]> {
     validateAddress(user, 'user');
     try {
-      const result = await this.contract.call('get_user_orders', new Address(user));
+      const result = await this.contract.call('get_user_orders', new Address(user.toString()));
       const orders = this.convertScValToOrderArray(result.result);
       return orders;
     } catch (error) {
@@ -261,7 +261,7 @@ export class MarketClient {
     try {
       const result = await this.contract.call(
         'get_recent_trades', 
-        new Address(tokenAddress), 
+        new Address(tokenAddress.toString()), 
         new ScInt(limit)
       );
       const trades = this.convertScValToTradeArray(result.result);
@@ -282,10 +282,10 @@ export class MarketClient {
     try {
       const account = await this.server.getAccount(admin.toString());
       
-      const call = this.contract.call('add_supported_token', new Address(tokenAddress));
+      const call = this.contract.call('add_supported_token', new Address(tokenAddress.toString()));
 
       const transaction = new TransactionBuilder(account, {
-        fee: txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE,
+        fee: String(txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE),
         networkPassphrase: this.config.stellar.passphrase
       })
         .addOperation(call)
@@ -319,7 +319,7 @@ export class MarketClient {
       const call = this.contract.call('set_pause_status', paused);
 
       const transaction = new TransactionBuilder(account, {
-        fee: txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE,
+        fee: String(txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE),
         networkPassphrase: this.config.stellar.passphrase
       })
         .addOperation(call)
@@ -356,7 +356,7 @@ export class MarketClient {
       const call = this.contract.call('update_config', configScVal);
 
       const transaction = new TransactionBuilder(account, {
-        fee: txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE,
+        fee: String(txOptions.fee || this.config.defaultFeeRate || DEFAULT_FEE_RATE),
         networkPassphrase: this.config.stellar.passphrase
       })
         .addOperation(call)
@@ -476,11 +476,11 @@ export class MarketClient {
     }
   }
 
-  private convertMetadataToScMap(metadata: Record<string, string>): xdr.ScMap {
+  private convertMetadataToScMap(metadata: Record<string, string>): any {
     if (!metadata || typeof metadata !== 'object') {
-      return new xdr.ScMap({ map: [] });
+      return new (xdr as any).ScMap({ map: [] });
     }
-    const map = new xdr.ScMap({
+    const map = new (xdr as any).ScMap({
       map: Object.entries(metadata).map(([key, value]) => ({
         key: xdr.ScVal.scvSymbol(key),
         val: xdr.ScVal.scvSymbol(value)
@@ -522,7 +522,7 @@ export class MarketClient {
       return error;
     }
 
-    const message = error.message || String(error);
+    const message = (error as Error).message || String(error);
 
     if (message.includes('timeout')) {
       return new TimeoutError(message);
